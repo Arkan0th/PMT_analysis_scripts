@@ -185,7 +185,7 @@ def fit_main_peak(hist, threshold_adc=40, frac=0.7):
 def process_file(input_file):
     print(f"\nProcessing {input_file}", flush=True)
     output_file = os.path.join(os.path.dirname(os.path.abspath(input_file)),
-                               "analysis_" + os.path.basename(input_file))
+                               "clean_" + os.path.basename(input_file))
     fin = ROOT.TFile.Open(input_file, "READ")
     if not fin or fin.IsZombie():
         if fin:
