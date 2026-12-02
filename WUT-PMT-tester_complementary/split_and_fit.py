@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Split a PMT ROOT tree into CHxx directories, with one fitted ADC histogram per channel."""
+"""Split a PMT ROOT tree into CHxx directories, with an optional fitted ADC SPE histogram per channel."""
 
 import argparse
 import glob
@@ -13,6 +13,10 @@ import ROOT
 ROOT.gROOT.SetBatch(True)
 ROOT.gStyle.SetOptStat(0)
 ROOT.gStyle.SetOptFit(0)
+
+# Set True to create the pedestal-corrected ADC SPE histogram and Gaussian fit.
+# Set False to split the original event trees only.
+PERFORM_ADC_SPE_FIT = False
 
 ADC_MAX = 4096
 XRANGE = ADC_MAX // 2
@@ -38,6 +42,7 @@ class Splitter {
     TTree *tree;
     TLeaf *channel;
     TLeaf *adc;
+    bool performAdcSpeFit;
     std::map<I, std::array<I, 4096>> adcCounts;
     std::map<I, TH1D*> spectra;
     std::map<I, I> offsets;
@@ -51,30 +56,35 @@ class Splitter {
                       << "%)" << std::endl;
     }
 public:
-    explicit Splitter(TTree *t): tree(t), channel(t->GetLeaf("channel")), adc(t->GetLeaf("adc")) {
+    explicit Splitter(TTree *t, bool performFit):
+        tree(t), channel(t->GetLeaf("channel")),
+        adc(performFit ? t->GetLeaf("adc") : nullptr), performAdcSpeFit(performFit) {
         if (!channel || std::string(channel->GetTypeName()) != "Long64_t" ||
             channel->GetLeafCount() || channel->GetLenStatic() != 1)
             throw std::runtime_error("Expected a scalar Long64_t channel leaf");
-        if (!adc || std::string(adc->GetTypeName()) != "Long64_t" ||
-            adc->GetLeafCount() || adc->GetLenStatic() != 1)
+        if (performAdcSpeFit && (!adc || std::string(adc->GetTypeName()) != "Long64_t" ||
+            adc->GetLeafCount() || adc->GetLenStatic() != 1))
             throw std::runtime_error("Expected a scalar Long64_t adc leaf");
     }
     void discover() {
         const I n = tree->GetEntries();
         auto *branch = channel->GetBranch();
-        auto *adcBranch = adc->GetBranch();
-        progress("Scan 1/2 (channel and ADC)", 0, n);
+        auto *adcBranch = performAdcSpeFit ? adc->GetBranch() : nullptr;
+        const char *label = performAdcSpeFit ? "Scan 1/2 (channel and ADC)" : "Scan 1/2 (channel only)";
+        progress(label, 0, n);
         for (I i = 0; i < n; ++i) {
             if (branch->GetEntry(i) <= 0)
                 throw std::runtime_error("Cannot read channel at entry " + std::to_string(i));
-            if (adcBranch != branch && adcBranch->GetEntry(i) <= 0)
-                throw std::runtime_error("Cannot read ADC at entry " + std::to_string(i));
             const I ch = channel->GetValueLong64();
-            const I a = adc->GetValueLong64();
             ++counts[ch];
-            auto &bins = adcCounts[ch];
-            if (a >= 0 && a < 4096) ++bins[static_cast<size_t>(a)];
-            progress("Scan 1/2 (channel and ADC)", i+1, n);
+            if (performAdcSpeFit) {
+                if (adcBranch != branch && adcBranch->GetEntry(i) <= 0)
+                    throw std::runtime_error("Cannot read ADC at entry " + std::to_string(i));
+                const I a = adc->GetValueLong64();
+                auto &bins = adcCounts[ch];
+                if (a >= 0 && a < 4096) ++bins[static_cast<size_t>(a)];
+            }
+            progress(label, i+1, n);
         }
     }
     std::vector<I> channelIDs() const {
@@ -102,15 +112,17 @@ public:
     }
     void split() {
         const I n = tree->GetEntries();
-        progress("Scan 2/2 (copy events and fill ADC)", 0, n);
+        const char *label = performAdcSpeFit ? "Scan 2/2 (copy events and fill ADC)" : "Scan 2/2 (copy events only)";
+        progress(label, 0, n);
         for (I i = 0; i < n; ++i) {
             if (tree->GetEntry(i) <= 0)
                 throw std::runtime_error("Cannot read event " + std::to_string(i));
             const I ch = channel->GetValueLong64();
             if (copies.at(ch)->Fill() < 0)
                 throw std::runtime_error("Cannot write event " + std::to_string(i));
-            spectra.at(ch)->Fill(static_cast<double>(adc->GetValueLong64()) - offsets.at(ch));
-            progress("Scan 2/2 (copy events and fill ADC)", i+1, n);
+            if (performAdcSpeFit)
+                spectra.at(ch)->Fill(static_cast<double>(adc->GetValueLong64()) - offsets.at(ch));
+            progress(label, i+1, n);
         }
     }
 };
@@ -146,6 +158,7 @@ def fit_main_peak(hist, threshold_adc=40, frac=0.7):
         return None, "insufficient_initial_bins"
 
     initial = ROOT.TF1(f"initial_{hist.GetName()}", "gaus", xmin, xmax)
+    initial.AddToGlobalList(False)
     initial.SetParameters(max_counts, hist.GetBinCenter(max_bin),
                           max(hist.GetBinWidth(max_bin), (xmax - xmin) / 2.0))
     result = hist.Fit(initial, "RQ0SN")
@@ -158,6 +171,7 @@ def fit_main_peak(hist, threshold_adc=40, frac=0.7):
     if not enough_fit_bins(hist, low, high):
         return None, "insufficient_final_bins"
     fit = ROOT.TF1(f"fit_{hist.GetName()}", "gaus", low, high)
+    fit.AddToGlobalList(False)
     fit.SetParameters(initial.GetParameter(0), mu, sigma)
     result = hist.Fit(fit, "RQ0S", "", low, high)
     if (int(result) != 0 or fit.GetNDF() <= 0 or
@@ -188,8 +202,9 @@ def process_file(input_file):
         n_events = int(tree.GetEntries())
         print(f"Input events: {n_events:,}", flush=True)
 
-        # First pass reads only channel and ADC, to find the original pedestal.
-        splitter = ROOT.PMTSplit.Splitter(tree)
+        print(f"ADC SPE fitting: {'enabled' if PERFORM_ADC_SPE_FIT else 'disabled'}", flush=True)
+        # First pass reads channel and, only if fitting is enabled, ADC.
+        splitter = ROOT.PMTSplit.Splitter(tree, PERFORM_ADC_SPE_FIT)
         splitter.discover()
         channels = [int(ch) for ch in splitter.channelIDs()]
         print("Channels:", [ch + 1 for ch in channels], flush=True)
@@ -228,11 +243,14 @@ def process_file(input_file):
             copies[ch] = (directory, clone)
             splitter.setCopy(ch, clone)
 
+            if not PERFORM_ADC_SPE_FIT:
+                continue
+
             pedestal = float(splitter.pedestal(ch))
             pedestal_int = math.floor(pedestal) if math.isfinite(pedestal) else 0
             pedestals[ch] = pedestal
             hist = ROOT.TH1D(
-                f"adc_ch{ch+1:02d}",
+                "adc_SPE_fit",
                 f"ADC {name};ADC - pedestal corrected;Entries",
                 XRANGE, 0, XRANGE,
             )
@@ -245,7 +263,7 @@ def process_file(input_file):
             histograms[ch] = hist
             splitter.setSpectrum(ch, hist, pedestal_int)
 
-        # Second pass copies each event once and fills its corrected ADC histogram.
+        # Second pass copies each event once and optionally fills its ADC histogram.
         splitter.split()
         total = 0
         for ch, (directory, clone) in copies.items():
@@ -256,6 +274,10 @@ def process_file(input_file):
             directory.cd()
             if clone.Write("pmt_events", ROOT.TObject.kOverwrite) <= 0:
                 raise OSError(f"Cannot write CH{ch+1:02d}/pmt_events")
+            if not PERFORM_ADC_SPE_FIT:
+                print(f"CH{ch+1:02d}: {count:,} events", flush=True)
+                continue
+
             hist = histograms[ch]
             if int(hist.GetEntries()) != count:
                 raise RuntimeError(f"ADC histogram entry mismatch for CH{ch+1:02d}")
